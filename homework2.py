@@ -12,6 +12,9 @@ from stable_baselines3 import PPO
 
 from VAE_image_generate import StateVAE
 
+from stable_baselines3 import SAC
+from stable_baselines3.common.callbacks import CheckpointCallback
+
 
 class Hw2Env(environment.BaseEnv):
 
@@ -121,7 +124,7 @@ class Hw2Env(environment.BaseEnv):
         ee_pos = self.data.site(self._ee_site).xpos[:2]
         target_pos = np.concatenate([ee_pos, [1.06]])
         target_pos[:2] = np.clip(target_pos[:2] + action, [0.25, -0.3], [0.75, 0.3])
-        success = self._set_ee_in_cartesian(target_pos, rotation=[-90, 0, 180], n_splits=5, threshold=0.04)
+        success = self._set_ee_in_cartesian(target_pos, rotation=[-90, 0, 180], n_splits=5, threshold=0.04, max_iters=100)
         self._t += 1
 
         state = self.high_level_state()#self.state()
@@ -138,9 +141,29 @@ class Hw2Env(environment.BaseEnv):
         return state, reward, terminal, truncated
 
 
+class ContinuousHw2Env(Hw2Env):
+    def step(self, action):
+        # Action is expected to be a 2D continuous vector [dx, dy] in range [-1, 1]
+        scaled_action = action * self._delta
+        ee_pos = self.data.site(self._ee_site).xpos[:2]
+
+        target_pos = np.concatenate([ee_pos, [1.06]])
+        target_pos[:2] = np.clip(target_pos[:2] + scaled_action, [0.25, -0.3], [0.75, 0.3])
+
+        success = self._set_ee_in_cartesian(target_pos, rotation=[-90, 0, 180], n_splits=5, threshold=0.04)
+        self._t += 1
+
+        state = self.high_level_state()
+        reward = self.reward()
+        terminal = self.is_terminal()
+        truncated = self.is_truncated()
+
+        return state, reward, terminal, truncated
+
+
 # --- UPDATED: Gymnasium Wrapper with Combined State ---
 class GymLatentHw2Env(gym.Env):
-    def __init__(self, base_env, vae_path="encoder_vae.pth", device="cpu"):#"cuda"):
+    def __init__(self, base_env, vae_path="encoder_vae.pth", device="cpu", model="PPO"):#"cuda"):
         super().__init__()
         self.base_env = base_env
         self.device = device
@@ -149,7 +172,18 @@ class GymLatentHw2Env(gym.Env):
         self.vae.load_state_dict(torch.load(vae_path, map_location=device))
         self.vae.eval()
 
-        self.action_space = spaces.Discrete(8)
+        #for PPO
+        if model == "PPO":
+            self.action_space = spaces.Discrete(8)
+        # for SAC
+        elif model == "SAC":
+            self.action_space = spaces.Box(
+                low=-1.0,
+                high=1.0,
+                shape=(2,),
+                dtype=np.float32
+            )
+
         # observation space is now 64 (VAE) + 12 (High Level State) = 76
         self.observation_space = spaces.Box(
             low=-np.inf,
@@ -218,6 +252,44 @@ def train_sb3_ppo(config):
     model.save(save_path)
     print(f"Training complete. Model saved to {save_path}.zip")
 
+def train_sb3_sac(config):
+    device = "cpu" # "cuda" if torch.cuda.is_available() else "cpu"
+
+    # Initialize the continuous environments
+    base_env = ContinuousHw2Env(render_mode="offscreen")
+    env = GymLatentHw2Env(base_env, vae_path="encoder_vae.pth", device=device, model="SAC")
+
+    tb_log_dir = f"./sac_tensorboard_exp{config['NO_EXP']}/"
+
+    # Setup the callback to save the model periodically in the tensorboard directory
+    checkpoint_callback = CheckpointCallback(
+        save_freq=config.get("LOG_FREQ", 2048), # Save frequency in timesteps
+        save_path=tb_log_dir,
+        name_prefix="sac_model_checkpoint"
+    )
+
+    model = SAC(
+        "MlpPolicy",
+        env,
+        learning_rate=config["LEARNING_RATE"],
+        buffer_size=100000,   # Standard replay buffer size for SAC
+        batch_size=256,       # Standard batch size for SAC
+        gamma=config["GAMMA"],
+        verbose=1,
+        tensorboard_log=tb_log_dir
+    )
+
+    print(f"Starting SAC Training... Logging to {tb_log_dir}")
+    model.learn(
+        total_timesteps=config["TOTAL_TIMESTEPS"],
+        callback=checkpoint_callback,
+        progress_bar=True
+    )
+
+    save_path = f"sac_latent_agent_exp{config['NO_EXP']}"
+    model.save(save_path)
+    print(f"Training complete. Final model saved to {save_path}.zip")
+
 if __name__ == "__main__":
     config = {
         "GAMMA": 0.99,
@@ -230,4 +302,4 @@ if __name__ == "__main__":
     with open(f"config_exp_{config['NO_EXP']}.json", "w") as f:
         json.dump(config, f)
 
-    train_sb3_ppo(config)
+    train_sb3_sac(config)
