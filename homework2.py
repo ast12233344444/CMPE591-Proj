@@ -120,23 +120,18 @@ class Hw2Env(environment.BaseEnv):
         return self._t >= self._max_timesteps
 
     def step(self, action_id):
-        action = self._actions[action_id] * self._delta
+        action = self._actions[int(action_id)] * self._delta
         ee_pos = self.data.site(self._ee_site).xpos[:2]
         target_pos = np.concatenate([ee_pos, [1.06]])
         target_pos[:2] = np.clip(target_pos[:2] + action, [0.25, -0.3], [0.75, 0.3])
         success = self._set_ee_in_cartesian(target_pos, rotation=[-90, 0, 180], n_splits=5, threshold=0.04, max_iters=100)
         self._t += 1
 
-        state = self.high_level_state()#self.state()
+        state = self.high_level_state()
         reward = self.reward()
         terminal = self.is_terminal()
 
         truncated = self.is_truncated()
-        #if success:
-        #    truncated = self.is_truncated()
-        #else:
-        #    truncated = True
-        #    #reward -= 50
 
         return state, reward, terminal, truncated
 
@@ -150,7 +145,7 @@ class ContinuousHw2Env(Hw2Env):
         target_pos = np.concatenate([ee_pos, [1.06]])
         target_pos[:2] = np.clip(target_pos[:2] + scaled_action, [0.25, -0.3], [0.75, 0.3])
 
-        success = self._set_ee_in_cartesian(target_pos, rotation=[-90, 0, 180], n_splits=5, threshold=0.04)
+        success = self._set_ee_in_cartesian(target_pos, rotation=[-90, 0, 180], n_splits=5, threshold=0.04, max_iters=100)
         self._t += 1
 
         state = self.high_level_state()
@@ -163,20 +158,21 @@ class ContinuousHw2Env(Hw2Env):
 
 # --- UPDATED: Gymnasium Wrapper with Combined State ---
 class GymLatentHw2Env(gym.Env):
-    def __init__(self, base_env, vae_path="encoder_vae.pth", device="cpu", model="PPO"):#"cuda"):
+    def __init__(self, base_env, vae_path="encoder_vae.pth", device="cuda", model="PPO", is_continuous=True, with_vae = False):
         super().__init__()
         self.base_env = base_env
         self.device = device
+        self.with_vae = with_vae
 
         self.vae = StateVAE(latent_dim=64).to(device)
         self.vae.load_state_dict(torch.load(vae_path, map_location=device))
         self.vae.eval()
 
         #for PPO
-        if model == "PPO":
+        if not is_continuous:
             self.action_space = spaces.Discrete(8)
         # for SAC
-        elif model == "SAC":
+        else:
             self.action_space = spaces.Box(
                 low=-1.0,
                 high=1.0,
@@ -188,24 +184,28 @@ class GymLatentHw2Env(gym.Env):
         self.observation_space = spaces.Box(
             low=-np.inf,
             high=np.inf,
-            shape=(12,), # (76,),
+            shape=(76,) if with_vae else (12,), # (76,),
             dtype=np.float32
         )
 
     def _get_combined_state(self):
         # 1. Extract Visual Latent (64-D)
-        #pixels = self.base_env.state().unsqueeze(0).to(self.device)
-        #with torch.no_grad():
-        #    x = self.vae.encoder(pixels)
-        #    x = x.view(x.size(0), -1)
-        #    mu = self.vae.fc_mu(x)
-        #latent_vec = mu.squeeze(0).cpu().numpy().astype(np.float32)
+        if self.with_vae:
+            pixels = self.base_env.state().unsqueeze(0).to(self.device)
+            with torch.no_grad():
+                x = self.vae.encoder(pixels)
+                x = x.view(x.size(0), -1)
+                mu = self.vae.fc_mu(x)
+            latent_vec = mu.squeeze(0).cpu().numpy().astype(np.float32)
 
         # 2. Extract Explicit High-Level State (12-D)
         hl_state = self.base_env.high_level_state().astype(np.float32)
 
-        # 3. Fuse them together (76-D)
-        return np.concatenate([ hl_state]) # latent_vec,
+        if self.with_vae:
+            # 3. Fuse them together (76-D)
+            return np.concatenate([latent_vec, hl_state]) #
+        else:
+            return np.concatenate([hl_state])
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
@@ -226,13 +226,21 @@ class GymLatentHw2Env(gym.Env):
 
 
 # --- NEW: SB3 PPO Training Loop ---
-def train_sb3_ppo(config):
-    device = "cpu" #"cuda" if torch.cuda.is_available() else "cpu"
+def train_sb3_ppo(config, with_vae, cont_action):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    base_env = Hw2Env(n_actions=config["N_ACTIONS"], render_mode="offscreen")
-    env = GymLatentHw2Env(base_env, vae_path="encoder_vae.pth", device=device)
+    #base_env = Hw2Env(n_actions=config["N_ACTIONS"], render_mode="offscreen")
+    base_env = ContinuousHw2Env(render_mode="offscreen") if cont_action else Hw2Env(n_actions=config["N_ACTIONS"],
+                                                                                    render_mode="offscreen")
+    env = GymLatentHw2Env(base_env, vae_path="encoder_vae.pth", device=device, with_vae= with_vae, model="PPO", is_continuous=cont_action)
 
     tb_log_dir = f"./ppo_tensorboard_exp{config['NO_EXP']}/"
+
+    checkpoint_callback = CheckpointCallback(
+        save_freq=config.get("LOG_FREQ", 2048),  # Save frequency in timesteps
+        save_path=tb_log_dir,
+        name_prefix="ppo_model_checkpoint"
+    )
 
     model = PPO(
         "MlpPolicy",
@@ -246,18 +254,18 @@ def train_sb3_ppo(config):
     )
 
     print(f"Starting PPO Training... Logging to {tb_log_dir}")
-    model.learn(total_timesteps=config["TOTAL_TIMESTEPS"], progress_bar=True)
+    model.learn(total_timesteps=config["TOTAL_TIMESTEPS"], callback=checkpoint_callback, progress_bar=True)
 
     save_path = f"ppo_latent_agent_exp{config['NO_EXP']}"
     model.save(save_path)
     print(f"Training complete. Model saved to {save_path}.zip")
 
 def train_sb3_sac(config):
-    device = "cpu" # "cuda" if torch.cuda.is_available() else "cpu"
+    device =  "cuda" if torch.cuda.is_available() else "cpu"
 
     # Initialize the continuous environments
     base_env = ContinuousHw2Env(render_mode="offscreen")
-    env = GymLatentHw2Env(base_env, vae_path="encoder_vae.pth", device=device, model="SAC")
+    env = GymLatentHw2Env(base_env, vae_path="encoder_vae.pth", device=device, model="SAC", is_continuous=True)
 
     tb_log_dir = f"./sac_tensorboard_exp{config['NO_EXP']}/"
 
@@ -265,7 +273,7 @@ def train_sb3_sac(config):
     checkpoint_callback = CheckpointCallback(
         save_freq=config.get("LOG_FREQ", 2048), # Save frequency in timesteps
         save_path=tb_log_dir,
-        name_prefix="sac_model_checkpoint"
+        name_prefix=f"sac_model_checkpoint_{config['NO_EXP']}"
     )
 
     model = SAC(
@@ -296,10 +304,12 @@ if __name__ == "__main__":
         "LEARNING_RATE": 0.0003, # PPO standard LR
         "N_ACTIONS": 8,
         "TOTAL_TIMESTEPS": 500000, # 500k steps is standard for this complexity
-        "NO_EXP": 1
+        "NO_EXP": 3,
+        "LOG_FREQ": 5000
     }
 
     with open(f"config_exp_{config['NO_EXP']}.json", "w") as f:
         json.dump(config, f)
 
-    train_sb3_sac(config)
+    #train_sb3_sac(config)
+    train_sb3_ppo(config, with_vae=False, cont_action=True)
